@@ -69,9 +69,13 @@ func newLog(storage Storage) *RaftLog {
 		panic(err)
 	}
 
-	entries, err := storage.Entries(firstIndex, lastIndex+1)
-	if err != nil {
-		panic(err)
+	var entries []pb.Entry
+	// Only fetch entries if there are any to fetch (firstIndex <= lastIndex)
+	if firstIndex <= lastIndex {
+		entries, err = storage.Entries(firstIndex, lastIndex+1)
+		if err != nil {
+			panic(err)
+		}
 	}
 
 	return &RaftLog{

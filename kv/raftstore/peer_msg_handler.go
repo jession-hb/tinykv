@@ -1,6 +1,7 @@
 package raftstore
 
 import (
+	"bytes"
 	"fmt"
 	"reflect"
 	"time"
@@ -142,6 +143,7 @@ func (p *peerMsgHandler) execEntry(entry *eraftpb.Entry, WB *engine_util.WriteBa
 		case raft_cmdpb.AdminCmdType_CompactLog:
 			p.execCompactLog(entry, req, WB)
 		case raft_cmdpb.AdminCmdType_Split:
+			p.execSplit(entry, req, WB)
 		}
 	}
 
@@ -380,10 +382,14 @@ func (d *peerMsgHandler) processProposals(resp *raft_cmdpb.RaftCmdResponse, entr
 		}
 
 		if isExecSnap {
-			p.cb.Txn = d.peerStorage.Engines.Kv.NewTransaction(false) // 只读事务
+			if p.cb != nil {
+				p.cb.Txn = d.peerStorage.Engines.Kv.NewTransaction(false) // 只读事务
+			}
 		}
 		// 调用回调函数返回结果
-		p.cb.Done(resp)
+		if p.cb != nil {
+			p.cb.Done(resp)
+		}
 		d.proposals = d.proposals[1:]
 	}
 }
@@ -558,7 +564,18 @@ func (d *peerMsgHandler) proposeRaftCommand(msg *raft_cmdpb.RaftCmdRequest, cb *
 			}
 			cb.Done(resp)
 		case raft_cmdpb.AdminCmdType_Split:
-
+			// 首先验证是否是针对最新的region发起的split请求
+			if err := d.validateSplitRegion(msg.Header.RegionEpoch, req.Split.SplitKey); err != nil {
+				cb.Done(ErrResp(err))
+				return
+			}
+			data, err := msg.Marshal()
+			if err != nil {
+				log.Panic(err)
+			}
+			p := &proposal{index: d.nextProposalIndex(), term: d.Term(), cb: cb}
+			d.proposals = append(d.proposals, p)
+			d.RaftGroup.Propose(data)
 		}
 	}
 }
@@ -1027,4 +1044,79 @@ func (d *peerMsgHandler) peerExists(peerID uint64) bool {
 		}
 	}
 	return false
+}
+
+func (d *peerMsgHandler) execSplit(entry *eraftpb.Entry, req *raft_cmdpb.AdminRequest, WB *engine_util.WriteBatch) {
+	if err := util.CheckKeyInRegion(req.Split.SplitKey, d.Region()); err != nil {
+		resp := ErrResp(err)
+		d.processProposals(resp, entry, false)
+		return
+	}
+	if len(req.Split.SplitKey) == 0 {
+		log.Errorf("%s split key should not be empty", d.Tag)
+		return
+	}
+	splitKey := req.Split.SplitKey
+	if len(d.Region().StartKey) > 0 && bytes.Equal(splitKey, d.Region().StartKey) {
+		return
+	}
+
+	if len(req.Split.NewPeerIds) != len(d.Region().Peers) {
+		resp := ErrResp(errors.Errorf("length of NewPeerIds != length of Peers"))
+		d.processProposals(resp, entry, false)
+		return
+	}
+
+	log.Infof("region %d peer %d at key %v begin to split", d.regionId, d.PeerId(), splitKey)
+
+	d.ctx.storeMeta.Lock()
+	d.Region().RegionEpoch.Version++
+	newRegion := &metapb.Region{
+		Id:       req.Split.NewRegionId,
+		StartKey: splitKey,
+		EndKey:   d.Region().EndKey,
+		RegionEpoch: &metapb.RegionEpoch{
+			ConfVer: 1,
+			Version: 1,
+		},
+		Peers: make([]*metapb.Peer, 0),
+	}
+	d.Region().EndKey = splitKey
+	newRegion.RegionEpoch.Version = d.Region().RegionEpoch.Version
+
+	for i, p := range d.Region().Peers {
+		newRegion.Peers = append(newRegion.Peers, &metapb.Peer{
+			Id:      req.Split.NewPeerIds[i],
+			StoreId: p.StoreId,
+		})
+	}
+
+	meta.WriteRegionState(WB, d.Region(), rspb.PeerState_Normal)
+	meta.WriteRegionState(WB, newRegion, rspb.PeerState_Normal)
+
+	d.ctx.storeMeta.regions[newRegion.Id] = newRegion
+	d.ctx.storeMeta.regionRanges.ReplaceOrInsert(&regionItem{region: d.Region()})
+	d.ctx.storeMeta.regionRanges.ReplaceOrInsert(&regionItem{region: newRegion})
+	d.ctx.storeMeta.Unlock()
+
+	newPeer, err := createPeer(d.storeID(), d.ctx.cfg, d.ctx.regionTaskSender, d.ctx.engine, newRegion)
+	if err != nil {
+		log.Panic(err)
+	}
+	d.ctx.router.register(newPeer)
+	d.ctx.router.send(newRegion.Id, message.Msg{Type: message.MsgTypeStart})
+
+	resp := &raft_cmdpb.RaftCmdResponse{
+		Header: &raft_cmdpb.RaftResponseHeader{},
+		AdminResponse: &raft_cmdpb.AdminResponse{
+			CmdType: raft_cmdpb.AdminCmdType_Split,
+			Split: &raft_cmdpb.SplitResponse{
+				Regions: []*metapb.Region{d.Region(), newRegion},
+			},
+		},
+	}
+	d.processProposals(resp, entry, false)
+
+	d.notifyHeartbeatScheduler(d.Region(), d.peer)
+	d.notifyHeartbeatScheduler(newRegion, newPeer)
 }
